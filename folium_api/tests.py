@@ -2390,10 +2390,52 @@ class IntegerQueryParamValidationTests(APITestCase):
             status=Item.Status.AVAILABLE,
         )
 
+    def test_year_min_and_year_max_filter_inclusively(self):
+        before = Book.objects.create(
+            title="PgInt Anterior",
+            isbn="9788420412147",
+            publication_year=2019,
+            editorial=self.editorial,
+        )
+        after = Book.objects.create(
+            title="PgInt Posterior",
+            isbn="9788420412148",
+            publication_year=2021,
+            editorial=self.editorial,
+        )
+
+        min_response = self.client.get("/api/v1/book/?year_min=2020")
+        self.assertEqual(min_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {book["id"] for book in min_response.data["results"]},
+            {self.book.id, after.id},
+        )
+
+        max_response = self.client.get("/api/v1/book/?year_max=2019")
+        self.assertEqual(max_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {book["id"] for book in max_response.data["results"]},
+            {before.id},
+        )
+
+        range_response = self.client.get(
+            "/api/v1/book/?year_min=2020&year_max=2020"
+        )
+        self.assertEqual(range_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [book["id"] for book in range_response.data["results"]],
+            [self.book.id],
+        )
+
     def test_invalid_and_overflow_numeric_filters_return_400_not_500(self):
         for bad_year in ("abc", "0", "-10", "99999999999999"):
             res = self.client.get(f"/api/v1/book/?year={bad_year}")
             self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+            for param in ("year_min", "year_max"):
+                range_res = self.client.get(
+                    f"/api/v1/book/?{param}={bad_year}"
+                )
+                self.assertEqual(range_res.status_code, status.HTTP_400_BAD_REQUEST)
 
         self.client.force_authenticate(user=self.librarian)
         for bad_book in ("abc", "0", "99999999999999"):

@@ -490,12 +490,18 @@ class BookViewSet(viewsets.ModelViewSet):
 
                 genre = self.request.query_params.get('genre')
                 year = self.request.query_params.get('year')
+                year_min = self.request.query_params.get('year_min')
+                year_max = self.request.query_params.get('year_max')
                 search = self.request.query_params.get('search') or self.request.query_params.get('q')
 
                 if genre:
                         qs = qs.filter(genres__name__icontains=genre)
                 if year:
                         qs = qs.filter(publication_year=parse_pg_int(year, 'year'))
+                if year_min:
+                        qs = qs.filter(publication_year__gte=parse_pg_int(year_min, 'year_min'))
+                if year_max:
+                        qs = qs.filter(publication_year__lte=parse_pg_int(year_max, 'year_max'))
                 if search:
                         search = search.strip()
                         qs = qs.annotate(
