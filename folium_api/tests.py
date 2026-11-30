@@ -2,7 +2,7 @@ from datetime import datetime, time, timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -639,6 +639,21 @@ class CatalogPublicReadOnlyTests(APITestCase):
         self.assertIn(response_items.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
         response_loans = self.client.get(reverse("folium_api:loan-list"))
         self.assertIn(response_loans.status_code, [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN])
+
+    def test_reader_cannot_read_items_and_librarian_can(self):
+        item = Item.objects.create(book=self.book, inventory_code="PERM-ITEM-1")
+
+        self.client.force_authenticate(user=self.reader)
+        res_list_reader = self.client.get(reverse("folium_api:item-list"))
+        self.assertEqual(res_list_reader.status_code, status.HTTP_403_FORBIDDEN)
+        res_detail_reader = self.client.get(reverse("folium_api:item-detail", args=[item.id]))
+        self.assertEqual(res_detail_reader.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.librarian)
+        res_list_lib = self.client.get(reverse("folium_api:item-list"))
+        self.assertEqual(res_list_lib.status_code, status.HTTP_200_OK)
+        res_detail_lib = self.client.get(reverse("folium_api:item-detail", args=[item.id]))
+        self.assertEqual(res_detail_lib.status_code, status.HTTP_200_OK)
 
 
 class LoanCounterTests(APITestCase):
@@ -1600,6 +1615,7 @@ class BillingMercadoPagoTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("plan_code", response.data)
 
+    @override_settings(DEBUG=True)
     def test_checkout_preference_valid_payload(self):
         url = reverse("folium_api:billing-checkout")
         payload = {
@@ -1615,6 +1631,7 @@ class BillingMercadoPagoTests(APITestCase):
         self.assertIn("preference_id", response.data["checkout"])
         self.assertIn("init_point", response.data["checkout"])
 
+    @override_settings(DEBUG=True)
     def test_checkout_creates_pending_subscription(self):
         url = reverse("folium_api:billing-checkout")
         response = self.client.post(
@@ -1642,6 +1659,7 @@ class BillingMercadoPagoTests(APITestCase):
             response.data["checkout"]["preference_id"],
         )
 
+    @override_settings(DEBUG=True)
     @patch(
         "folium_api.mercadopago_service.MercadoPagoService.fetch_payment_details",
         return_value={
@@ -1701,3 +1719,1083 @@ class BillingMercadoPagoTests(APITestCase):
             PaymentTransaction.objects.filter(mp_payment_id="PAYMENT-123").count(),
             1,
         )
+
+    @override_settings(DEBUG=False)
+    def test_production_blocks_unconfigured_checkout_and_payment_verification(self):
+        with patch.dict("os.environ", {"MP_ACCESS_TOKEN": ""}, clear=False):
+            checkout_res = self.client.post(
+                reverse("folium_api:billing-checkout"),
+                {
+                    "plan_code": "BASIC",
+                    "billing_cycle": "MONTHLY",
+                    "organization_name": "Biblioteca Prod",
+                    "payer_email": "prod@biblioteca.org",
+                },
+                format="json",
+            )
+            self.assertEqual(checkout_res.status_code, status.HTTP_502_BAD_GATEWAY)
+
+            verify_res = self.client.get(
+                reverse("folium_api:billing-payment-status"),
+                {"payment_id": "SIM-FAKE-123", "payment_status": "approved"},
+            )
+            self.assertEqual(verify_res.status_code, status.HTTP_502_BAD_GATEWAY)
+
+    @override_settings(DEBUG=False)
+    def test_production_webhook_requires_hmac_and_validates_simulated_currency_and_amount(self):
+        import hashlib
+        import hmac
+        import time
+
+        plan = SubscriptionPlan.objects.create(
+            code="BASIC",
+            name="Folium Gestión",
+            monthly_price="247000.00",
+            annual_monthly_equivalent="205800.00",
+        )
+        subscription = LibrarySubscription.objects.create(
+            plan=plan,
+            organization_name="Biblioteca HMAC",
+            payer_email="hmac@biblioteca.org",
+            external_reference="FOLIUM-BASIC-MONTHLY-HMAC",
+            billing_cycle=LibrarySubscription.BillingCycle.MONTHLY,
+        )
+        url = reverse("folium_api:billing-mp-webhook")
+
+        # 1. Unsigned webhook rejected in production (DEBUG=False)
+        with patch.dict("os.environ", {"MP_WEBHOOK_SECRET": ""}, clear=False):
+            unsigned_res = self.client.post(
+                url,
+                {"type": "payment", "data": {"id": "PAY-UNAUTH"}},
+                format="json",
+            )
+            self.assertEqual(unsigned_res.status_code, status.HTTP_401_UNAUTHORIZED)
+            self.assertFalse(WebhookEventLog.objects.latest("id").signature_valid)
+
+        secret = "test-webhook-secret-key"
+        def signed_headers(data_id, req_id="req-1"):
+            ts = str(int(time.time()))
+            manifest = f"id:{str(data_id).lower()};request-id:{req_id};ts:{ts};"
+            v1 = hmac.new(secret.encode("utf-8"), manifest.encode("utf-8"), hashlib.sha256).hexdigest()
+            return {"HTTP_X_REQUEST_ID": req_id, "HTTP_X_SIGNATURE": f"ts={ts},v1={v1}"}
+
+        with patch.dict("os.environ", {"MP_WEBHOOK_SECRET": secret}, clear=False):
+            # 2. Simulated payment rejected with 400
+            with patch(
+                "folium_api.mercadopago_service.MercadoPagoService.fetch_payment_details",
+                return_value={
+                    "id": "SIM-1",
+                    "external_reference": subscription.external_reference,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 247000,
+                    "simulated": True,
+                },
+            ):
+                sim_res = self.client.post(
+                    url,
+                    {"type": "payment", "data": {"id": "SIM-1"}},
+                    format="json",
+                    **signed_headers("SIM-1", "req-sim"),
+                )
+                self.assertEqual(sim_res.status_code, status.HTTP_400_BAD_REQUEST)
+                subscription.refresh_from_db()
+                self.assertEqual(subscription.status, LibrarySubscription.Status.PENDING)
+
+            # 3. Underpaid payment rejected with 400 and does not activate
+            with patch(
+                "folium_api.mercadopago_service.MercadoPagoService.fetch_payment_details",
+                return_value={
+                    "id": "PAY-UNDER",
+                    "external_reference": subscription.external_reference,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 1.00,
+                },
+            ):
+                under_res = self.client.post(
+                    url,
+                    {"type": "payment", "data": {"id": "PAY-UNDER"}},
+                    format="json",
+                    **signed_headers("PAY-UNDER", "req-under"),
+                )
+                self.assertEqual(under_res.status_code, status.HTTP_400_BAD_REQUEST)
+                subscription.refresh_from_db()
+                self.assertEqual(subscription.status, LibrarySubscription.Status.PENDING)
+
+            # 4. Wrong currency rejected with 400 and does not activate
+            with patch(
+                "folium_api.mercadopago_service.MercadoPagoService.fetch_payment_details",
+                return_value={
+                    "id": "PAY-USD",
+                    "external_reference": subscription.external_reference,
+                    "status": "approved",
+                    "currency_id": "USD",
+                    "transaction_amount": 247000,
+                },
+            ):
+                usd_res = self.client.post(
+                    url,
+                    {"type": "payment", "data": {"id": "PAY-USD"}},
+                    format="json",
+                    **signed_headers("PAY-USD", "req-usd"),
+                )
+                self.assertEqual(usd_res.status_code, status.HTTP_400_BAD_REQUEST)
+                subscription.refresh_from_db()
+                self.assertEqual(subscription.status, LibrarySubscription.Status.PENDING)
+
+            # 5. Valid signed, exact amount & currency activates subscription
+            with patch(
+                "folium_api.mercadopago_service.MercadoPagoService.fetch_payment_details",
+                return_value={
+                    "id": "PAY-OK",
+                    "external_reference": subscription.external_reference,
+                    "status": "approved",
+                    "currency_id": "ARS",
+                    "transaction_amount": 247000,
+                    "payer": {"email": "hmac@biblioteca.org"},
+                },
+            ):
+                ok_res = self.client.post(
+                    url,
+                    {"type": "payment", "data": {"id": "PAY-OK"}},
+                    format="json",
+                    **signed_headers("PAY-OK", "req-ok"),
+                )
+                self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+                subscription.refresh_from_db()
+                self.assertEqual(subscription.status, LibrarySubscription.Status.ACTIVE)
+
+
+class UserPrivilegeEscalationTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="priv-admin",
+            dni=91000001,
+            email="priv-admin@example.com",
+            password="StrongAdminPassword-123!",
+            rol=User.Rol.ADMIN,
+        )
+        self.librarian = User.objects.create_user(
+            username="priv-librarian",
+            dni=91000002,
+            email="priv-librarian@example.com",
+            password="StrongLibrarianPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.reader = User.objects.create_user(
+            username="priv-reader",
+            dni=91000003,
+            email="priv-reader@example.com",
+            password="StrongReaderPassword-123!",
+            rol=User.Rol.USER,
+        )
+
+    def test_librarian_cannot_create_or_promote_to_admin(self):
+        self.client.force_authenticate(user=self.librarian)
+        create_res = self.client.post(
+            "/api/v1/user/",
+            {
+                "username": "new-admin",
+                "dni": 91000004,
+                "email": "new-admin@example.com",
+                "rol": User.Rol.ADMIN,
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        promote_res = self.client.patch(
+            f"/api/v1/user/{self.reader.id}/",
+            {"rol": User.Rol.ADMIN},
+            format="json",
+        )
+        self.assertEqual(promote_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.reader.refresh_from_db()
+        self.assertEqual(self.reader.rol, User.Rol.USER)
+
+    def test_librarian_cannot_view_or_modify_admin_or_other_user_password(self):
+        self.client.force_authenticate(user=self.librarian)
+
+        list_res = self.client.get("/api/v1/user/")
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        returned_ids = [u["id"] for u in list_res.data]
+        self.assertNotIn(self.admin.id, returned_ids)
+        self.assertIn(self.reader.id, returned_ids)
+
+        by_dni_res = self.client.get(f"/api/v1/user/by-dni/{self.admin.dni}/")
+        self.assertEqual(by_dni_res.status_code, status.HTTP_404_NOT_FOUND)
+
+        patch_admin = self.client.patch(
+            f"/api/v1/user/{self.admin.id}/",
+            {"password": "HackedPassword-123!"},
+            format="json",
+        )
+        self.assertEqual(patch_admin.status_code, status.HTTP_404_NOT_FOUND)
+
+        patch_reader_pw = self.client.patch(
+            f"/api/v1/user/{self.reader.id}/",
+            {"password": "OtherPassword-123!"},
+            format="json",
+        )
+        self.assertEqual(patch_reader_pw.status_code, status.HTTP_400_BAD_REQUEST)
+        self.reader.refresh_from_db()
+        self.assertTrue(self.reader.check_password("StrongReaderPassword-123!"))
+
+        patch_reader_active = self.client.patch(
+            f"/api/v1/user/{self.reader.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(patch_reader_active.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_admin_can_manage_roles_and_passwords(self):
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.patch(
+            f"/api/v1/user/{self.librarian.id}/",
+            {"rol": User.Rol.ADMIN, "password": "RotatedAdminPassword-123!"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.librarian.refresh_from_db()
+        self.assertEqual(self.librarian.rol, User.Rol.ADMIN)
+        self.assertTrue(self.librarian.check_password("RotatedAdminPassword-123!"))
+
+
+class PasswordPolicyValidationTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="pw-admin",
+            dni=91100001,
+            email="pw-admin@example.com",
+            password="StrongAdminPassword-123!",
+            rol=User.Rol.ADMIN,
+        )
+
+    def test_register_rejects_numeric_common_and_similar_passwords(self):
+        for bad_pw in ("12345678", "password", "lectornuevo1"):
+            with self.subTest(password=bad_pw):
+                res = self.client.post(
+                    reverse("folium_api:reader-register"),
+                    {
+                        "username": "lectornuevo1",
+                        "dni": 91100002,
+                        "first_name": "Lector",
+                        "last_name": "Nuevo",
+                        "email": "lectornuevo1@example.com",
+                        "password": bad_pw,
+                    },
+                    format="json",
+                )
+                self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("password", res.data)
+
+    def test_user_create_and_update_enforce_password_validators(self):
+        self.client.force_authenticate(user=self.admin)
+        create_res = self.client.post(
+            "/api/v1/user/",
+            {
+                "username": "usuariodeprueba",
+                "dni": 91100003,
+                "first_name": "Maria",
+                "last_name": "Lopez",
+                "email": "maria.lopez@example.com",
+                "password": "usuariodeprueba",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", create_res.data)
+
+        valid_res = self.client.post(
+            "/api/v1/user/",
+            {
+                "username": "usuariodeprueba",
+                "dni": 91100003,
+                "first_name": "Maria",
+                "last_name": "Lopez",
+                "email": "maria.lopez@example.com",
+                "password": "Complex-User-Secret-2026!",
+            },
+            format="json",
+        )
+        self.assertEqual(valid_res.status_code, status.HTTP_201_CREATED)
+        user_id = valid_res.data["id"]
+
+        patch_res = self.client.patch(
+            f"/api/v1/user/{user_id}/",
+            {"password": "12345678"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", patch_res.data)
+
+
+class SeedDataSafetyTests(APITestCase):
+    def test_seed_data_aborts_when_debug_is_false_without_force(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from django.test import override_settings
+
+        with override_settings(DEBUG=False):
+            with self.assertRaises(CommandError):
+                call_command("seed_data")
+
+    def test_seed_data_without_flush_preserves_existing_loans_and_reservations(self):
+        import io
+        import tempfile
+        from django.core.management import call_command
+        from django.test import override_settings
+
+        editorial = Editorial.objects.create(name="Editorial Persistente")
+        book = Book.objects.create(title="Libro Existente", editorial=editorial)
+        item = Item.objects.create(
+            book=book,
+            inventory_code="KEEP-001",
+            status=Item.Status.LOANED,
+        )
+        reader = User.objects.create_user(
+            username="keep-reader",
+            dni=91200001,
+            email="keep-reader@example.com",
+            password="StrongKeepPassword-123!",
+        )
+        loan = Loan.objects.create(
+            item=item,
+            user=reader,
+            loaned_at=timezone.now() - timedelta(days=2),
+            due_at=timezone.now() + timedelta(days=12),
+        )
+        reservation = Reservation.objects.create(
+            book=book,
+            user=reader,
+            status=Reservation.StatusReservation.PENDING,
+            expires_at=timezone.now() + timedelta(days=3),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(DEBUG=True, MEDIA_ROOT=tmp_media):
+                call_command("seed_data", stdout=io.StringIO(), stderr=io.StringIO())
+
+        self.assertTrue(Loan.objects.filter(pk=loan.pk).exists())
+        self.assertTrue(Reservation.objects.filter(pk=reservation.pk).exists())
+        item.refresh_from_db()
+        self.assertEqual(item.status, Item.Status.LOANED)
+
+
+class AuthExceptionHandlerTests(APITestCase):
+    def setUp(self):
+        self.inactive_user = User.objects.create_user(
+            username="inactive-reader",
+            dni=91300001,
+            email="inactive@example.com",
+            password="StrongPassword-123!",
+            is_active=False,
+        )
+
+    def test_401_responses_are_uniform_and_logged(self):
+        from folium_api.exceptions import UNIFORM_AUTH_ERROR_DETAIL
+
+        with self.assertLogs("folium_api.auth", level="WARNING") as unauth_logs:
+            unauth_res = self.client.get("/api/v1/user/")
+        self.assertEqual(unauth_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(unauth_res.data, {"detail": UNIFORM_AUTH_ERROR_DETAIL})
+        self.assertTrue(unauth_logs.output)
+
+        with self.assertLogs("folium_api.auth", level="WARNING") as bad_creds_logs:
+            bad_creds_res = self.client.post(
+                reverse("token_obtain_pair"),
+                {"username": "nonexistent", "password": "wrong"},
+                format="json",
+            )
+        self.assertEqual(bad_creds_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(bad_creds_res.data, {"detail": UNIFORM_AUTH_ERROR_DETAIL})
+        self.assertTrue(bad_creds_logs.output)
+
+        with self.assertLogs("folium_api.auth", level="WARNING") as inactive_logs:
+            inactive_res = self.client.post(
+                reverse("token_obtain_pair"),
+                {"username": "inactive-reader", "password": "StrongPassword-123!"},
+                format="json",
+            )
+        self.assertEqual(inactive_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(inactive_res.data, {"detail": UNIFORM_AUTH_ERROR_DETAIL})
+        self.assertTrue(inactive_logs.output)
+
+        with self.assertLogs("folium_api.auth", level="WARNING") as jwt_logs:
+            bad_jwt_res = self.client.get(
+                "/api/v1/user/",
+                HTTP_AUTHORIZATION="Bearer not.a.valid.jwt",
+            )
+        self.assertEqual(bad_jwt_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(bad_jwt_res.data, {"detail": UNIFORM_AUTH_ERROR_DETAIL})
+        self.assertTrue(jwt_logs.output)
+
+
+class TrailingSlashPostRoutesTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="slash-reader",
+            dni=91400001,
+            email="slash-reader@example.com",
+            password="StrongPassword-123!",
+        )
+
+    def test_token_refresh_and_webhook_accept_post_without_trailing_slash(self):
+        token_res = self.client.post(
+            "/api/v1/token",
+            {"username": "slash-reader", "password": "StrongPassword-123!"},
+            format="json",
+        )
+        self.assertEqual(token_res.status_code, status.HTTP_200_OK)
+        self.assertIn("access", token_res.data)
+        self.assertIn("refresh", token_res.data)
+
+        refresh_res = self.client.post(
+            "/api/v1/token/refresh",
+            {"refresh": token_res.data["refresh"]},
+            format="json",
+        )
+        self.assertEqual(refresh_res.status_code, status.HTTP_200_OK)
+        self.assertIn("access", refresh_res.data)
+
+        webhook_res = self.client.post(
+            "/api/v1/billing/webhook/mercadopago",
+            {"type": "merchant_order", "data": {"id": "999999"}},
+            format="json",
+        )
+        self.assertNotEqual(webhook_res.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(webhook_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        with override_settings(DEBUG=True):
+            dev_webhook_res = self.client.post(
+                "/api/v1/billing/webhook/mercadopago",
+                {"type": "merchant_order", "data": {"id": "999999"}},
+                format="json",
+            )
+            self.assertEqual(dev_webhook_res.status_code, status.HTTP_200_OK)
+
+
+class FavoriteBehaviorTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="fav-reader",
+            dni=91500001,
+            email="fav-reader@example.com",
+            password="StrongPassword-123!",
+        )
+        self.editorial = Editorial.objects.create(name="Fav Editorial")
+        self.book = Book.objects.create(title="Libro Favorito", editorial=self.editorial)
+        self.deleted_book = Book.objects.create(
+            title="Libro Eliminado",
+            editorial=self.editorial,
+            deleted_at=timezone.now(),
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_duplicate_favorite_returns_200_and_soft_deleted_book_returns_400(self):
+        first = self.client.post("/api/v1/favorites/", {"book": self.book.id}, format="json")
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED)
+
+        second = self.client.post("/api/v1/favorites/", {"book": self.book.id}, format="json")
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(first.data["id"], second.data["id"])
+        self.assertEqual(
+            User.favorites.through.objects.filter(user=self.user, book=self.book).count(),
+            1,
+        )
+
+        deleted_res = self.client.post(
+            "/api/v1/favorites/",
+            {"book": self.deleted_book.id},
+            format="json",
+        )
+        self.assertEqual(deleted_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("book", deleted_res.data)
+
+
+class BookOptionsHttpHandlerTests(APITestCase):
+    def test_http_options_and_book_options_action_both_work(self):
+        options_meta = self.client.options("/api/v1/book/")
+        self.assertEqual(options_meta.status_code, status.HTTP_200_OK)
+
+        book_options_res = self.client.get(reverse("folium_api:book-options"))
+        self.assertEqual(book_options_res.status_code, status.HTTP_200_OK)
+
+
+class ItemStateMachineTests(APITestCase):
+    def setUp(self):
+        self.librarian = User.objects.create_user(
+            username="fsm-librarian",
+            dni=91600001,
+            email="fsm-librarian@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.reader = User.objects.create_user(
+            username="fsm-reader",
+            dni=91600002,
+            email="fsm-reader@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.USER,
+        )
+        self.editorial = Editorial.objects.create(name="FSM Editorial")
+        self.book = Book.objects.create(title="FSM Libro", editorial=self.editorial)
+        self.deleted_book = Book.objects.create(
+            title="FSM Eliminado",
+            editorial=self.editorial,
+            deleted_at=timezone.now(),
+        )
+        self.client.force_authenticate(user=self.librarian)
+
+    def test_item_fsm_blocks_invalid_transitions_and_allows_mark_reviewed(self):
+        deleted_book_res = self.client.post(
+            "/api/v1/items/",
+            {"book": self.deleted_book.id, "inventory_code": "FSM-DEL-1"},
+            format="json",
+        )
+        self.assertEqual(deleted_book_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        for blocked_status in (Item.Status.LOANED, Item.Status.RESERVED):
+            create_blocked = self.client.post(
+                "/api/v1/items/",
+                {
+                    "book": self.book.id,
+                    "inventory_code": f"FSM-{blocked_status}",
+                    "status": blocked_status,
+                },
+                format="json",
+            )
+            self.assertEqual(create_blocked.status_code, status.HTTP_400_BAD_REQUEST)
+
+        created_res = self.client.post(
+            "/api/v1/items/",
+            {"book": self.book.id, "inventory_code": "FSM-OK-1", "location": "A1"},
+            format="json",
+        )
+        self.assertEqual(created_res.status_code, status.HTTP_201_CREATED)
+        item_id = created_res.data["id"]
+
+        to_damaged = self.client.patch(
+            f"/api/v1/items/{item_id}/",
+            {"status": Item.Status.DAMAGED},
+            format="json",
+        )
+        self.assertEqual(to_damaged.status_code, status.HTTP_200_OK)
+
+        direct_rehabilitate = self.client.patch(
+            f"/api/v1/items/{item_id}/",
+            {"status": Item.Status.AVAILABLE},
+            format="json",
+        )
+        self.assertEqual(direct_rehabilitate.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.reader)
+        reader_review = self.client.post(f"/api/v1/items/{item_id}/mark-reviewed/")
+        self.assertEqual(reader_review.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.librarian)
+        lib_review = self.client.post(f"/api/v1/items/{item_id}/mark-reviewed/")
+        self.assertEqual(lib_review.status_code, status.HTTP_200_OK)
+        self.assertEqual(lib_review.data["status"], Item.Status.AVAILABLE)
+
+        repeat_review = self.client.post(f"/api/v1/items/{item_id}/mark-reviewed/")
+        self.assertEqual(repeat_review.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_item_blocks_status_change_and_delete_when_loaned_or_reserved(self):
+        loaned_item = Item.objects.create(
+            book=self.book,
+            inventory_code="FSM-LOAN-1",
+            status=Item.Status.LOANED,
+            location="Estante 1",
+        )
+        loan = Loan.objects.create(
+            item=loaned_item,
+            user=self.reader,
+            loaned_at=timezone.now() - timedelta(days=1),
+            due_at=timezone.now() + timedelta(days=7),
+        )
+
+        # Updating location without changing status stays allowed
+        patch_location = self.client.patch(
+            f"/api/v1/items/{loaned_item.id}/",
+            {"status": Item.Status.LOANED, "location": "Estante 2"},
+            format="json",
+        )
+        self.assertEqual(patch_location.status_code, status.HTTP_200_OK)
+
+        patch_status = self.client.patch(
+            f"/api/v1/items/{loaned_item.id}/",
+            {"status": Item.Status.DAMAGED},
+            format="json",
+        )
+        self.assertEqual(patch_status.status_code, status.HTTP_400_BAD_REQUEST)
+
+        del_loaned = self.client.delete(f"/api/v1/items/{loaned_item.id}/")
+        self.assertEqual(del_loaned.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(Loan.objects.filter(pk=loan.pk).exists())
+
+        reserved_item = Item.objects.create(
+            book=self.book,
+            inventory_code="FSM-RES-1",
+            status=Item.Status.RESERVED,
+        )
+        reservation = Reservation.objects.create(
+            book=self.book,
+            item=reserved_item,
+            user=self.reader,
+            status=Reservation.StatusReservation.PENDING,
+            expires_at=timezone.now() + timedelta(days=2),
+        )
+
+        patch_reserved = self.client.patch(
+            f"/api/v1/items/{reserved_item.id}/",
+            {"status": Item.Status.DAMAGED},
+            format="json",
+        )
+        self.assertEqual(patch_reserved.status_code, status.HTTP_400_BAD_REQUEST)
+
+        del_reserved = self.client.delete(f"/api/v1/items/{reserved_item.id}/")
+        self.assertEqual(del_reserved.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(Reservation.objects.filter(pk=reservation.pk).exists())
+
+        free_item = Item.objects.create(
+            book=self.book,
+            inventory_code="FSM-FREE-1",
+            status=Item.Status.AVAILABLE,
+        )
+        del_free = self.client.delete(f"/api/v1/items/{free_item.id}/")
+        self.assertEqual(del_free.status_code, status.HTTP_204_NO_CONTENT)
+
+
+class IntegerQueryParamValidationTests(APITestCase):
+    def setUp(self):
+        self.librarian = User.objects.create_user(
+            username="pgint-librarian",
+            dni=91700001,
+            email="pgint-librarian@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.editorial = Editorial.objects.create(name="PgInt Editorial")
+        self.book = Book.objects.create(
+            title="PgInt Libro",
+            isbn="9788420412146",
+            publication_year=2020,
+            editorial=self.editorial,
+        )
+        self.item = Item.objects.create(
+            book=self.book,
+            inventory_code="9788420412146",
+            status=Item.Status.AVAILABLE,
+        )
+
+    def test_year_min_and_year_max_filter_inclusively(self):
+        before = Book.objects.create(
+            title="PgInt Anterior",
+            isbn="9788420412147",
+            publication_year=2019,
+            editorial=self.editorial,
+        )
+        after = Book.objects.create(
+            title="PgInt Posterior",
+            isbn="9788420412148",
+            publication_year=2021,
+            editorial=self.editorial,
+        )
+
+        min_response = self.client.get("/api/v1/book/?year_min=2020")
+        self.assertEqual(min_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {book["id"] for book in min_response.data["results"]},
+            {self.book.id, after.id},
+        )
+
+        max_response = self.client.get("/api/v1/book/?year_max=2019")
+        self.assertEqual(max_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {book["id"] for book in max_response.data["results"]},
+            {before.id},
+        )
+
+        range_response = self.client.get(
+            "/api/v1/book/?year_min=2020&year_max=2020"
+        )
+        self.assertEqual(range_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [book["id"] for book in range_response.data["results"]],
+            [self.book.id],
+        )
+
+    def test_invalid_and_overflow_numeric_filters_return_400_not_500(self):
+        for bad_year in ("abc", "0", "-10", "99999999999999"):
+            res = self.client.get(f"/api/v1/book/?year={bad_year}")
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+            for param in ("year_min", "year_max"):
+                range_res = self.client.get(
+                    f"/api/v1/book/?{param}={bad_year}"
+                )
+                self.assertEqual(range_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.librarian)
+        for bad_book in ("abc", "0", "99999999999999"):
+            items_res = self.client.get(f"/api/v1/items/?book={bad_book}")
+            self.assertEqual(items_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+            reviews_res = self.client.get(f"/api/v1/reviews/?book={bad_book}")
+            self.assertEqual(reviews_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        for bad_dni in ("abc", "0", "99999999999999"):
+            users_res = self.client.get(f"/api/v1/user/?dni={bad_dni}")
+            self.assertEqual(users_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        by_dni_overflow = self.client.get("/api/v1/user/by-dni/99999999999999/")
+        self.assertEqual(by_dni_overflow.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Mixed text/ID filters ignore out-of-range numeric IDs and still search text fields
+        loan_item_search = self.client.get("/api/v1/loan/?item=9788420412146")
+        self.assertEqual(loan_item_search.status_code, status.HTTP_200_OK)
+
+        loan_user_search = self.client.get("/api/v1/loan/?user=99999999999999")
+        self.assertEqual(loan_user_search.status_code, status.HTTP_200_OK)
+
+        res_user_search = self.client.get("/api/v1/reservations/?user=99999999999999")
+        self.assertEqual(res_user_search.status_code, status.HTTP_200_OK)
+
+        res_book_search = self.client.get("/api/v1/reservations/?book=9788420412146")
+        self.assertEqual(res_book_search.status_code, status.HTTP_200_OK)
+
+
+class LoanConcurrencyAndIntegrityTests(APITestCase):
+    def setUp(self):
+        self.librarian = User.objects.create_user(
+            username="loan-lock-lib",
+            dni=91800001,
+            email="loan-lock-lib@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.reader_1 = User.objects.create_user(
+            username="loan-lock-r1",
+            dni=91800002,
+            email="loan-lock-r1@example.com",
+            password="StrongPassword-123!",
+        )
+        self.reader_2 = User.objects.create_user(
+            username="loan-lock-r2",
+            dni=91800003,
+            email="loan-lock-r2@example.com",
+            password="StrongPassword-123!",
+        )
+        self.editorial = Editorial.objects.create(name="LoanLock Editorial")
+        self.book = Book.objects.create(title="LoanLock Libro", editorial=self.editorial)
+        self.item = Item.objects.create(
+            book=self.book,
+            inventory_code="LOCK-001",
+            status=Item.Status.AVAILABLE,
+        )
+        self.client.force_authenticate(user=self.librarian)
+
+    def test_db_partial_unique_constraint_blocks_two_active_loans_same_item(self):
+        from django.db import IntegrityError, transaction
+
+        now = timezone.now()
+        first = Loan.objects.create(
+            item=self.item,
+            user=self.reader_1,
+            loaned_at=now - timedelta(days=2),
+            due_at=now + timedelta(days=5),
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Loan.objects.create(
+                    item=self.item,
+                    user=self.reader_2,
+                    loaned_at=now,
+                    due_at=now + timedelta(days=7),
+                )
+
+        first.returned_at = now - timedelta(hours=1)
+        first.save(update_fields=["returned_at"])
+
+        second = Loan.objects.create(
+            item=self.item,
+            user=self.reader_2,
+            loaned_at=now,
+            due_at=now + timedelta(days=7),
+        )
+        self.assertIsNotNone(second.pk)
+
+    def test_serializer_rechecks_item_under_lock_before_creating_loan(self):
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from folium_api.serializers import LoanWriteSerializer
+
+        serializer = LoanWriteSerializer(
+            data={"item": self.item.id, "user": self.reader_2.id}
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        # Simulate concurrent loan committed right after validation passed
+        now = timezone.now()
+        Loan.objects.create(
+            item=self.item,
+            user=self.reader_1,
+            loaned_at=now,
+            due_at=now + timedelta(days=10),
+        )
+        self.item.status = Item.Status.LOANED
+        self.item.save(update_fields=["status"])
+
+        with self.assertRaises(DRFValidationError):
+            serializer.save()
+
+    def test_cannot_reopen_returned_loan_or_overwrite_damaged_item_status(self):
+        create_res = self.client.post(
+            "/api/v1/loan/",
+            {"item": self.item.id, "user": self.reader_1.id},
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        loan_id = create_res.data["id"]
+
+        # Simulate item marked damaged before closing loan record
+        self.item.status = Item.Status.DAMAGED
+        self.item.save(update_fields=["status"])
+
+        return_res = self.client.patch(
+            f"/api/v1/loan/{loan_id}/",
+            {"returned_at": timezone.now().isoformat()},
+            format="json",
+        )
+        self.assertEqual(return_res.status_code, status.HTTP_200_OK)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.status, Item.Status.DAMAGED)
+
+        reopen_res = self.client.patch(
+            f"/api/v1/loan/{loan_id}/",
+            {"returned_at": None},
+            format="json",
+        )
+        self.assertEqual(reopen_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("returned_at", reopen_res.data)
+
+
+class ProductionHardeningSettingsTests(SimpleTestCase):
+    def test_production_defaults_disable_basic_auth_and_preserve_proxy_safety(self):
+        from django.conf import settings
+        from folium.settings import get_default_authentication_classes
+        from folium_api.mercadopago_service import MercadoPagoService
+
+        prod_auth = get_default_authentication_classes(False)
+        dev_auth = get_default_authentication_classes(True)
+        self.assertNotIn("rest_framework.authentication.BasicAuthentication", prod_auth)
+        self.assertIn("rest_framework.authentication.BasicAuthentication", dev_auth)
+
+        self.assertFalse(hasattr(settings, "SECURE_BROWSER_XSS_FILTER"))
+        self.assertEqual(settings.SECURE_PROXY_SSL_HEADER, ("HTTP_X_FORWARDED_PROTO", "https"))
+        self.assertGreaterEqual(settings.NUM_PROXIES, 1)
+        self.assertFalse(settings.ENABLE_HTTPS_REDIRECT)
+        self.assertTrue(settings.CSRF_TRUSTED_ORIGINS)
+
+        with override_settings(FRONTEND_URL="", FRONTEND_URLS=["https://folium.example.com"]):
+            with patch.dict("os.environ", {"FRONTEND_URL": ""}, clear=False):
+                service = MercadoPagoService()
+                self.assertEqual(service.frontend_url, "https://folium.example.com")
+
+
+class CatalogDeterministicOrderingTests(APITestCase):
+    def setUp(self):
+        self.editorial = Editorial.objects.create(name="Order Editorial")
+        self.b1 = Book.objects.create(title="Mismo Título", editorial=self.editorial)
+        self.b2 = Book.objects.create(title="Alpha", editorial=self.editorial)
+        self.b3 = Book.objects.create(title="Mismo Título", editorial=self.editorial)
+        self.b4 = Book.objects.create(title="Zeta", editorial=self.editorial)
+
+    def test_book_pagination_has_no_unordered_warning_and_deterministic_tie_break(self):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            page1 = self.client.get("/api/v1/book/?page=1&page_size=2")
+            page2 = self.client.get("/api/v1/book/?page=2&page_size=2")
+
+        self.assertEqual(page1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page2.status_code, status.HTTP_200_OK)
+        unordered_warnings = [
+            w for w in caught if "UnorderedObjectListWarning" in w.category.__name__
+        ]
+        self.assertEqual(unordered_warnings, [])
+
+        ids_returned = [item["id"] for item in page1.data["results"]] + [
+            item["id"] for item in page2.data["results"]
+        ]
+        self.assertEqual(ids_returned, [self.b2.id, self.b1.id, self.b3.id, self.b4.id])
+
+
+class QueryOptimizationNPlusOneTests(APITestCase):
+    def setUp(self):
+        self.editorial = Editorial.objects.create(name="Perf Editorial")
+        self.author = Author.objects.create(name="Ada", last_name="Lovelace")
+        self.genre = Genre.objects.create(name="Ciencia")
+        self.librarian = User.objects.create_user(
+            username="perf-lib",
+            dni=91900001,
+            email="perf-lib@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.reader = User.objects.create_user(
+            username="perf-reader",
+            dni=91900002,
+            email="perf-reader@example.com",
+            password="StrongPassword-123!",
+        )
+
+    def _create_books(self, start_idx, count):
+        for idx in range(start_idx, start_idx + count):
+            book = Book.objects.create(
+                title=f"Libro Perf {idx:02d}",
+                editorial=self.editorial,
+                publication_year=2020,
+            )
+            book.authors.add(self.author)
+            book.genres.add(self.genre)
+            Item.objects.create(
+                book=book,
+                inventory_code=f"PERF-{idx:03d}-A",
+                status=Item.Status.AVAILABLE,
+            )
+            Item.objects.create(
+                book=book,
+                inventory_code=f"PERF-{idx:03d}-L",
+                status=Item.Status.LOANED,
+            )
+            if idx % 2 == 0:
+                Reservation.objects.create(
+                    book=book,
+                    user=self.reader,
+                    status=Reservation.StatusReservation.PENDING,
+                    expires_at=timezone.now() + timedelta(days=3),
+                )
+
+    def test_book_list_available_items_and_recommendations_scale_in_constant_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self._create_books(1, 2)
+
+        def measure(url):
+            with CaptureQueriesContext(connection) as ctx:
+                res = self.client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            return len(ctx), res.data
+
+        q_books_2, data_books_2 = measure("/api/v1/book/?page_size=20")
+        q_recs_2, _ = measure("/api/v1/recommendation/")
+        self.client.force_authenticate(user=self.librarian)
+        q_avail_2, _ = measure("/api/v1/book/available/?page_size=20")
+        q_items_2, _ = measure("/api/v1/items/?page_size=20")
+
+        # Verify stock calculation remained accurate with unassigned pending reservation
+        first_book_payload = data_books_2["results"][0]
+        self.assertEqual(first_book_payload["total_items"], 2)
+        self.assertEqual(first_book_payload["available_items"], 1)
+
+        # Add 8 more books (with 16 items + reservations) -> query counts must stay O(1)
+        self.client.force_authenticate(user=None)
+        self._create_books(3, 8)
+
+        q_books_10, _ = measure("/api/v1/book/?page_size=20")
+        q_recs_10, _ = measure("/api/v1/recommendation/")
+        self.client.force_authenticate(user=self.librarian)
+        q_avail_10, _ = measure("/api/v1/book/available/?page_size=20")
+        q_items_10, _ = measure("/api/v1/items/?page_size=20")
+
+        self.assertEqual(q_books_10, q_books_2)
+        self.assertEqual(q_recs_10, q_recs_2)
+        self.assertEqual(q_avail_10, q_avail_2)
+        self.assertEqual(q_items_10, q_items_2)
+
+
+class ImporterSecurityLimitsTests(APITestCase):
+    def setUp(self):
+        self.librarian = User.objects.create_user(
+            username="imp-sec-lib",
+            dni=92000001,
+            email="imp-sec-lib@example.com",
+            password="StrongPassword-123!",
+            rol=User.Rol.LIBRARIAN,
+        )
+        self.client.force_authenticate(user=self.librarian)
+
+    def _build_xlsx(self, sheet_xml_bytes, shared_strings_xml=None):
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if shared_strings_xml is not None:
+                zf.writestr("xl/sharedStrings.xml", shared_strings_xml)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml_bytes)
+        return buf.getvalue()
+
+    def test_preview_rejects_oversized_file_xxe_zip_bomb_and_excess_rows(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        # 1. File larger than MAX_IMPORT_BYTES rejected with 400
+        with patch("folium_api.importer_views.MAX_IMPORT_BYTES", 64):
+            big_csv = SimpleUploadedFile(
+                "big.csv",
+                b"title,author\n" + b"Libro,Autor\n" * 10,
+                content_type="text/csv",
+            )
+            res_size = self.client.post("/api/v1/importer/preview/", {"file": big_csv}, format="multipart")
+            self.assertEqual(res_size.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. MARCXML with DOCTYPE/ENTITY rejected with 400
+        xxe_xml = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE collection [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            b'<collection><record><datafield tag="245"><subfield code="a">&xxe;</subfield></datafield></record></collection>'
+        )
+        res_xxe = self.client.post(
+            "/api/v1/importer/preview/",
+            {"file": SimpleUploadedFile("xxe.xml", xxe_xml, content_type="text/xml")},
+            format="multipart",
+        )
+        self.assertEqual(res_xxe.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. XLSX with DOCTYPE inside sheet1.xml rejected with 400
+        xxe_xlsx = self._build_xlsx(
+            b'<?xml version="1.0"?><!DOCTYPE worksheet><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'
+        )
+        res_xlsx_xxe = self.client.post(
+            "/api/v1/importer/preview/",
+            {"file": SimpleUploadedFile("xxe.xlsx", xxe_xlsx, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            format="multipart",
+        )
+        self.assertEqual(res_xlsx_xxe.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. XLSX zip bomb exceeding MAX_XLSX_UNCOMPRESSED_BYTES rejected with 400
+        bomb_xlsx = self._build_xlsx(
+            b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            + b'<row><c t="inlineStr"><is><t>' + b'A' * 5000 + b'</t></is></c></row>'
+            + b'</sheetData></worksheet>'
+        )
+        with patch("folium_api.importer_views.MAX_XLSX_UNCOMPRESSED_BYTES", 2048):
+            res_bomb = self.client.post(
+                "/api/v1/importer/preview/",
+                {"file": SimpleUploadedFile("bomb.xlsx", bomb_xlsx, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                format="multipart",
+            )
+            self.assertEqual(res_bomb.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 5. CSV exceeding MAX_IMPORT_ROWS rejected with 400
+        with patch("folium_api.importer_views.MAX_IMPORT_ROWS", 2):
+            many_rows = SimpleUploadedFile(
+                "many.csv",
+                b"title,author\nA,1\nB,2\nC,3\n",
+                content_type="text/csv",
+            )
+            res_rows = self.client.post("/api/v1/importer/preview/", {"file": many_rows}, format="multipart")
+            self.assertEqual(res_rows.status_code, status.HTTP_400_BAD_REQUEST)

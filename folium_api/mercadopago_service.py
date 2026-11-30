@@ -9,6 +9,8 @@ import urllib.request
 import uuid
 from decimal import Decimal
 
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 # ==============================================================================
@@ -230,7 +232,12 @@ class MercadoPagoService:
             or os.environ.get("MERCADOPAGO_WEBHOOK_SECRET")
             or ""
         ).strip()
-        self.frontend_url = os.environ.get("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+        configured_frontends = getattr(settings, "FRONTEND_URLS", []) or []
+        self.frontend_url = (
+            os.environ.get("FRONTEND_URL")
+            or getattr(settings, "FRONTEND_URL", "")
+            or (configured_frontends[0] if configured_frontends else "http://localhost:5173")
+        ).strip().rstrip("/")
         self.backend_url = (
             os.environ.get("BACKEND_PUBLIC_URL")
             or os.environ.get("BACKEND_URL")
@@ -407,6 +414,7 @@ class MercadoPagoService:
             }
 
         # Modo Simulación / Desarrollo Local (cuando aún no se cargó MP_ACCESS_TOKEN en .env)
+        self._ensure_simulation_allowed()
         simulated_pref_id = f"SANDBOX-PREF-{uuid.uuid4().hex[:14].upper()}"
         return {
             "mode": "LOCAL_SIMULATION",
@@ -487,6 +495,7 @@ class MercadoPagoService:
                 "currency_id": plan["currency_id"],
             }
 
+        self._ensure_simulation_allowed()
         simulated_sub_id = f"SANDBOX-SUB-{uuid.uuid4().hex[:12].upper()}"
         return {
             "mode": "LOCAL_SIMULATION",
@@ -500,12 +509,19 @@ class MercadoPagoService:
             "currency_id": plan["currency_id"],
         }
 
+    def _ensure_simulation_allowed(self) -> None:
+        if not settings.DEBUG:
+            raise MercadoPagoServiceError(
+                "La pasarela MercadoPago no está configurada en el servidor (falta MP_ACCESS_TOKEN)."
+            )
+
     def fetch_payment_details(self, payment_id: str) -> dict:
         """
         Consulta directamente en los servidores de MercadoPago el estado real de un pago.
         NUNCA se debe dar por válido un pago únicamente por los parámetros GET de retorno.
         """
         if not self.is_configured:
+            self._ensure_simulation_allowed()
             return {
                 "id": payment_id,
                 "status": "approved",

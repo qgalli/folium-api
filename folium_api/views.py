@@ -7,6 +7,7 @@ from rest_framework.response import Response
 from rest_framework import generics
 from rest_framework_simplejwt.views import TokenObtainPairView
 import random
+import re
 from django.db import transaction
 from django.db.models import (
         Avg,
@@ -17,6 +18,7 @@ from django.db.models import (
         F,
         IntegerField,
         OuterRef,
+        Prefetch,
         Q,
         Value,
         When,
@@ -28,6 +30,7 @@ from .passwords import generate_temporary_password
 from .serializers import *
 from rest_framework.exceptions import ValidationError
 from .permissions import (
+        is_admin,
         is_librarian_or_admin,
         IsLibrarianOrReadOnly,
         IsLibrarianOrPublicReadOnly,
@@ -35,6 +38,37 @@ from .permissions import (
 )
 
 # Create your views here.
+
+PG_INT_MIN = 1
+PG_INT_MAX = 2_147_483_647
+
+
+def parse_pg_int(raw_value, field_name, min_value=PG_INT_MIN, max_value=PG_INT_MAX):
+        """Parsea un entero dentro del rango int32 de PostgreSQL o lanza 400."""
+        value_str = str(raw_value).strip() if raw_value is not None else ''
+        if not re.fullmatch(r'[+-]?\d+', value_str):
+                raise ValidationError({
+                        field_name: f"El parámetro '{field_name}' debe ser un número entero válido."
+                })
+        parsed = int(value_str)
+        if parsed < min_value or parsed > max_value:
+                raise ValidationError({
+                        field_name: f"El parámetro '{field_name}' debe estar entre {min_value} y {max_value}."
+                })
+        return parsed
+
+
+def try_parse_pg_int(raw_value, min_value=PG_INT_MIN, max_value=PG_INT_MAX):
+        """Retorna el int32 válido si raw_value representa dígitos en rango; si no, None."""
+        if not raw_value:
+                return None
+        value_str = str(raw_value).strip()
+        if not value_str.isdigit() or len(value_str) > 10:
+                return None
+        parsed = int(value_str)
+        if min_value <= parsed <= max_value:
+                return parsed
+        return None
 
 # Usen clases para declarar las views. Un ejemplo hecho con la IA:
 
@@ -91,7 +125,7 @@ class ItemViewSet(viewsets.ModelViewSet):
                 'book__reservations',
         )
         serializer_class = ItemSerializer
-        permission_classes = [IsLibrarianOrReadOnly]
+        permission_classes = [IsLibrarianOrAdminUser]
         pagination_class = ItemPagination
 
         def get_queryset(self):
@@ -102,7 +136,14 @@ class ItemViewSet(viewsets.ModelViewSet):
                         'book__authors',
                         'book__genres',
                         'book__items',
-                        'book__reservations',
+                        Prefetch(
+                                'book__reservations',
+                                queryset=Reservation.objects.filter(
+                                        status=Reservation.StatusReservation.PENDING,
+                                        item__isnull=True,
+                                ),
+                                to_attr='prefetched_pending_reservations',
+                        ),
                 )
 
                 search = self.request.query_params.get('search') or self.request.query_params.get('q')
@@ -111,7 +152,7 @@ class ItemViewSet(viewsets.ModelViewSet):
                 book_param = self.request.query_params.get('book')
 
                 if book_param:
-                        qs = qs.filter(book_id=book_param)
+                        qs = qs.filter(book_id=parse_pg_int(book_param, 'book'))
 
                 if status_param:
                         qs = qs.filter(status=status_param)
@@ -142,9 +183,11 @@ class ItemViewSet(viewsets.ModelViewSet):
                                 'location', '-location'
                         ]
                         if ordering in valid_orderings:
-                                qs = qs.order_by(ordering)
+                                qs = qs.order_by(ordering, 'id')
+                        else:
+                                qs = qs.order_by('-created_at', '-id')
                 else:
-                        qs = qs.order_by('-created_at')
+                        qs = qs.order_by('-created_at', '-id')
 
                 return qs.distinct()
 
@@ -152,6 +195,75 @@ class ItemViewSet(viewsets.ModelViewSet):
                 if self.action in ['list', 'retrieve']:
                         return ItemReadSerializer
                 return ItemSerializer
+
+        def perform_destroy(self, instance):
+                if (
+                        instance.status == Item.Status.LOANED
+                        or Loan.objects.filter(item=instance, returned_at__isnull=True).exists()
+                ):
+                        raise ValidationError(
+                                "No se puede eliminar el ejemplar porque tiene un préstamo activo sin devolver."
+                        )
+
+                has_active_reservation = (
+                        Reservation.objects.filter(
+                                item=instance,
+                                status=Reservation.StatusReservation.PENDING,
+                        )
+                        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+                        .exists()
+                )
+                if has_active_reservation:
+                        raise ValidationError(
+                                "No se puede eliminar el ejemplar porque tiene una reserva pendiente vigente."
+                        )
+
+                instance.delete()
+
+        @action(
+                detail=True,
+                methods=['post'],
+                permission_classes=[IsLibrarianOrAdminUser],
+                url_path='mark-reviewed',
+                url_name='mark-reviewed',
+        )
+        def mark_reviewed(self, request, pk=None):
+                """Rehabilita a AVAILABLE un ejemplar DAMAGED o LOST tras revisión física."""
+                target = self.get_object()
+                with transaction.atomic():
+                        item = Item.objects.select_for_update().select_related('book').get(pk=target.pk)
+
+                        if item.status not in (Item.Status.DAMAGED, Item.Status.LOST):
+                                raise ValidationError({
+                                        "status": "Solo se pueden rehabilitar ejemplares en estado Dañado o Perdido."
+                                })
+
+                        if item.book.deleted_at is not None:
+                                raise ValidationError({
+                                        "book": "No se puede rehabilitar un ejemplar cuyo libro fue eliminado."
+                                })
+
+                        if item.loans.filter(returned_at__isnull=True).exists():
+                                raise ValidationError({
+                                        "status": "El ejemplar tiene un préstamo activo sin devolver."
+                                })
+
+                        has_active_reservation = (
+                                item.reservations.filter(status=Reservation.StatusReservation.PENDING)
+                                .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+                                .exists()
+                        )
+                        if has_active_reservation:
+                                raise ValidationError({
+                                        "status": "El ejemplar tiene una reserva pendiente vigente."
+                                })
+
+                        item.status = Item.Status.AVAILABLE
+                        item.save(update_fields=['status', 'updated_at'])
+
+                refreshed = self.get_queryset().get(pk=item.pk)
+                serializer = ItemReadSerializer(refreshed, context=self.get_serializer_context())
+                return Response(serializer.data, status=status.HTTP_200_OK)
 
 class LoanPagination(pagination.PageNumberPagination):
         page_size = 20
@@ -235,10 +347,9 @@ class LoanViewSet(viewsets.ModelViewSet):
                                 | Q(user__email__icontains=user_search)
                                 | Q(user_full_name__icontains=user_search)
                         )
-                        if user_search.isdigit() and len(user_search) <= 10:
-                                user_id = int(user_search)
-                                if user_id <= 2_147_483_647:
-                                        user_query |= Q(user_id=user_id)
+                        user_id = try_parse_pg_int(user_search)
+                        if user_id is not None:
+                                user_query |= Q(user_id=user_id)
                         qs = qs.annotate(
                                 user_full_name=Concat(
                                         F('user__first_name'),
@@ -252,8 +363,9 @@ class LoanViewSet(viewsets.ModelViewSet):
                                 Q(item__inventory_code__icontains=item_search)
                                 | Q(item__book__title__icontains=item_search)
                         )
-                        if item_search.isdigit():
-                                item_query |= Q(item_id=int(item_search))
+                        item_id = try_parse_pg_int(item_search)
+                        if item_id is not None:
+                                item_query |= Q(item_id=item_id)
                         qs = qs.filter(item_query)
 
                 valid_statuses = {'active', 'overdue', 'returned'}
@@ -344,7 +456,7 @@ class BookViewSet(viewsets.ModelViewSet):
         Controlador para gestionar los libros (catálogo).
         Permite lectura a lectores y gestión completa al bibliotecario.
         """
-        queryset = Book.objects.filter(deleted_at__isnull=True).select_related('editorial').prefetch_related('authors', 'genres')
+        queryset = Book.objects.filter(deleted_at__isnull=True).select_related('editorial').prefetch_related('authors', 'genres').order_by('title', 'id')
         serializer_class = BookWriteSerializer
         permission_classes = [IsLibrarianOrPublicReadOnly]
         pagination_class = BookPagination
@@ -364,16 +476,32 @@ class BookViewSet(viewsets.ModelViewSet):
 
                 qs = qs.select_related('editorial').prefetch_related('authors', 'genres')
                 if self.action in ['list', 'retrieve']:
-                        qs = qs.prefetch_related('items', 'reservations')
+                        qs = qs.prefetch_related(
+                                'items',
+                                Prefetch(
+                                        'reservations',
+                                        queryset=Reservation.objects.filter(
+                                                status=Reservation.StatusReservation.PENDING,
+                                                item__isnull=True,
+                                        ),
+                                        to_attr='prefetched_pending_reservations',
+                                ),
+                        )
 
                 genre = self.request.query_params.get('genre')
                 year = self.request.query_params.get('year')
+                year_min = self.request.query_params.get('year_min')
+                year_max = self.request.query_params.get('year_max')
                 search = self.request.query_params.get('search') or self.request.query_params.get('q')
 
                 if genre:
                         qs = qs.filter(genres__name__icontains=genre)
                 if year:
-                        qs = qs.filter(publication_year=year)
+                        qs = qs.filter(publication_year=parse_pg_int(year, 'year'))
+                if year_min:
+                        qs = qs.filter(publication_year__gte=parse_pg_int(year_min, 'year_min'))
+                if year_max:
+                        qs = qs.filter(publication_year__lte=parse_pg_int(year_max, 'year_max'))
                 if search:
                         search = search.strip()
                         qs = qs.annotate(
@@ -395,7 +523,7 @@ class BookViewSet(viewsets.ModelViewSet):
                         qs = qs.filter(items__status=Item.Status.AVAILABLE)
 
                 # distinct() evita libros duplicados cuando hay múltiples autores/géneros
-                return qs.distinct()
+                return qs.order_by('title', 'id').distinct()
 
         def get_serializer_class(self):
                 if self.action == 'list':
@@ -459,8 +587,8 @@ class BookViewSet(viewsets.ModelViewSet):
                 """
                 return BookRecommendationView.as_view()(request._request, *args, **kwargs)
 
-        @action(detail=False, methods=['get'], permission_classes=[IsLibrarianOrPublicReadOnly], url_path='options')
-        def options(self, request, *args, **kwargs):
+        @action(detail=False, methods=['get'], permission_classes=[IsLibrarianOrPublicReadOnly], url_path='options', url_name='options')
+        def book_options(self, request, *args, **kwargs):
                 """
                 Endpoint liviano sin paginación (máximo 50 resultados) para alimentar
                 selectores y buscadores en formularios (ItemForm, ItemEditModal).
@@ -485,7 +613,7 @@ class BookViewSet(viewsets.ModelViewSet):
                                 Q(author_full_name__icontains=search)
                         ).distinct()
 
-                qs = qs.only('id', 'title', 'isbn').order_by('title')[:50]
+                qs = qs.only('id', 'title', 'isbn').order_by('title', 'id')[:50]
                 serializer = BookOptionSerializer(qs, many=True)
                 return Response(serializer.data)
 
@@ -505,7 +633,15 @@ class BookViewSet(viewsets.ModelViewSet):
                 qs = Book.objects.filter(
                         deleted_at__isnull=True,
                         items__status=Item.Status.AVAILABLE
-                ).select_related('editorial').prefetch_related('authors', 'genres', 'items').distinct()
+                ).select_related('editorial').prefetch_related(
+                        'authors',
+                        'genres',
+                        Prefetch(
+                                'items',
+                                queryset=Item.objects.filter(status=Item.Status.AVAILABLE),
+                                to_attr='prefetched_available_items',
+                        ),
+                ).distinct()
 
                 search = request.query_params.get('search') or request.query_params.get('q')
                 if search:
@@ -573,7 +709,7 @@ class AuthorViewSet(viewsets.ModelViewSet):
         Sin paginación por defecto para nutrir selectores de formularios.
         Soporta búsqueda por texto con ?search= o ?q=.
         """
-        queryset = Author.objects.all()
+        queryset = Author.objects.all().order_by('last_name', 'name', 'id')
         serializer_class = AuthorSerializer
         permission_classes = [IsLibrarianOrPublicReadOnly]
 
@@ -593,7 +729,7 @@ class AuthorViewSet(viewsets.ModelViewSet):
                                 Q(last_name__icontains=search) |
                                 Q(full_name__icontains=search)
                         )
-                return qs
+                return qs.order_by('last_name', 'name', 'id')
 
 
 class GenreViewSet(viewsets.ModelViewSet):
@@ -603,7 +739,7 @@ class GenreViewSet(viewsets.ModelViewSet):
         Sin paginación por defecto para nutrir checkboxes y selectores de formularios.
         Soporta búsqueda por texto con ?search= o ?q=.
         """
-        queryset = Genre.objects.all()
+        queryset = Genre.objects.all().order_by('name', 'id')
         serializer_class = GenreSerializer
         permission_classes = [IsLibrarianOrPublicReadOnly]
 
@@ -613,7 +749,7 @@ class GenreViewSet(viewsets.ModelViewSet):
                 if search:
                         search = search.strip()
                         qs = qs.filter(name__icontains=search)
-                return qs
+                return qs.order_by('name', 'id')
 
 
 class EditorialViewSet(viewsets.ModelViewSet):
@@ -623,12 +759,12 @@ class EditorialViewSet(viewsets.ModelViewSet):
         Sin paginación por defecto para nutrir selectores de formularios sin recorrer libros.
         Soporta búsqueda por texto con ?search= o ?q=.
         """
-        queryset = Editorial.objects.all().order_by('name')
+        queryset = Editorial.objects.all().order_by('name', 'id')
         serializer_class = EditorialSerializer
         permission_classes = [IsLibrarianOrPublicReadOnly]
 
         def get_queryset(self):
-                qs = Editorial.objects.all().order_by('name')
+                qs = Editorial.objects.all().order_by('name', 'id')
                 search = self.request.query_params.get('search') or self.request.query_params.get('q')
                 if search:
                         search = search.strip()
@@ -647,7 +783,22 @@ class FavoriteViewSet(viewsets.ModelViewSet):
                 # Filtra por el usuario logueado y optimiza la carga de relaciones
                 return User.favorites.through.objects.filter(
                         user=self.request.user
-                ).select_related('user', 'book__editorial')
+                ).select_related('user', 'book__editorial').order_by('book__title', 'id')
+
+        def create(self, request, *args, **kwargs):
+                serializer = self.get_serializer(data=request.data)
+                serializer.is_valid(raise_exception=True)
+                favorite, created = User.favorites.through.objects.get_or_create(
+                        user=request.user,
+                        book=serializer.validated_data['book'],
+                )
+                output_serializer = self.get_serializer(favorite)
+                headers = self.get_success_headers(output_serializer.data) if created else {}
+                return Response(
+                        output_serializer.data,
+                        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+                        headers=headers,
+                )
 
         def perform_create(self, serializer):
                 # Asocia el favorito a la persona que mandó el token
@@ -702,21 +853,20 @@ class UserViewSet(viewsets.ModelViewSet):
         Controlador para que los bibliotecarios y administradores gestionen
         los usuarios del sistema (búsqueda por DNI para préstamos en mostrador y alta de lectores).
         """
-        queryset = User.objects.filter(deleted_at__isnull=True).order_by('-date_joined')
+        queryset = User.objects.filter(deleted_at__isnull=True).order_by('-date_joined', '-id')
         serializer_class = UserSerializer
         permission_classes = [IsLibrarianOrAdminUser]
 
         def get_queryset(self):
                 qs = User.objects.filter(deleted_at__isnull=True)
+                if not is_admin(self.request.user):
+                        qs = qs.exclude(Q(rol=User.Rol.ADMIN) | Q(is_superuser=True))
                 dni = self.request.query_params.get('dni')
                 search = self.request.query_params.get('search') or self.request.query_params.get('q')
                 rol = self.request.query_params.get('rol')
 
                 if dni:
-                        try:
-                                qs = qs.filter(dni=int(dni))
-                        except (ValueError, TypeError):
-                                return qs.none()
+                        qs = qs.filter(dni=parse_pg_int(dni, 'dni'))
 
                 if rol:
                         qs = qs.filter(rol=rol)
@@ -731,13 +881,17 @@ class UserViewSet(viewsets.ModelViewSet):
                                 Q(email__icontains=search)
                         )
 
-                return qs.order_by('-date_joined')
+                return qs.order_by('-date_joined', '-id')
 
         @action(detail=False, methods=['get'], url_path=r'by-dni/(?P<dni>\d+)')
         def by_dni(self, request, dni=None):
+                dni_int = parse_pg_int(dni, 'dni')
                 try:
-                        user = User.objects.get(dni=int(dni), deleted_at__isnull=True)
-                        serializer = UserSerializer(user)
+                        qs = User.objects.filter(deleted_at__isnull=True)
+                        if not is_admin(request.user):
+                                qs = qs.exclude(Q(rol=User.Rol.ADMIN) | Q(is_superuser=True))
+                        user = qs.get(dni=dni_int)
+                        serializer = UserSerializer(user, context={'request': request})
                         active_loans_count = Loan.objects.filter(user=user, returned_at__isnull=True).count()
                         data = serializer.data
                         data['active_loans_count'] = active_loans_count
@@ -821,8 +975,9 @@ class ReservationViewSet(viewsets.ModelViewSet):
                                 | Q(user__email__icontains=user_search)
                                 | Q(user_full_name__icontains=user_search)
                         )
-                        if user_search.isdigit():
-                                user_query |= Q(user_id=int(user_search))
+                        user_id = try_parse_pg_int(user_search)
+                        if user_id is not None:
+                                user_query |= Q(user_id=user_id)
                         queryset = queryset.annotate(
                                 user_full_name=Concat(
                                         F('user__first_name'),
@@ -836,10 +991,9 @@ class ReservationViewSet(viewsets.ModelViewSet):
                                 Q(book__title__icontains=book_search)
                                 | Q(book__isbn__icontains=book_search)
                         )
-                        if book_search.isdigit() and len(book_search) <= 10:
-                                book_id = int(book_search)
-                                if book_id <= 2_147_483_647:
-                                        book_query |= Q(book_id=book_id)
+                        book_id = try_parse_pg_int(book_search)
+                        if book_id is not None:
+                                book_query |= Q(book_id=book_id)
                         queryset = queryset.filter(book_query)
 
                 valid_statuses = {'pending', 'expired', 'completed', 'cancelled'}
@@ -1078,7 +1232,7 @@ class ReviewViewSet(viewsets.ModelViewSet):
         permission_classes = [permissions.IsAuthenticated]
 
         def get_queryset(self):
-                queryset = Review.objects.filter(deleted_at__isnull=True).select_related('book__editorial', 'user')
+                queryset = Review.objects.filter(deleted_at__isnull=True).select_related('book__editorial', 'user').order_by('-created_at', '-id')
                 user = self.request.user
                 is_moderator = is_librarian_or_admin(user)
 
@@ -1094,10 +1248,8 @@ class ReviewViewSet(viewsets.ModelViewSet):
 
                 # Si se filtra por libro, mostrar todas las reseñas comunitarias de ese libro
                 book_id = self.request.query_params.get('book')
-                if book_id is not None:
-                        if book_id.isdigit():
-                                return queryset.filter(book_id=int(book_id))
-                        return Review.objects.none()
+                if book_id is not None and book_id != '':
+                        return queryset.filter(book_id=parse_pg_int(book_id, 'book'))
 
                 # Sin filtro de libro: muestra las reseñas del propio usuario autenticado ("Mis reseñas")
                 return queryset.filter(user=user)
@@ -1154,7 +1306,19 @@ class RandomBookView(generics.GenericAPIView):
                                         filter=Q(reviews__deleted_at__isnull=True),
                                 )
                         )
-                        .prefetch_related("authors", "genres", "items", "reservations")
+                        .prefetch_related(
+                                "authors",
+                                "genres",
+                                "items",
+                                Prefetch(
+                                        "reservations",
+                                        queryset=Reservation.objects.filter(
+                                                status=Reservation.StatusReservation.PENDING,
+                                                item__isnull=True,
+                                        ),
+                                        to_attr="prefetched_pending_reservations",
+                                ),
+                        )
                         .first()
                 )
 
@@ -1195,7 +1359,19 @@ class BookRecommendationView(generics.GenericAPIView):
                                 F("review_count").desc(),
                                 "-id",
                         )
-                        .prefetch_related("authors", "genres", "items", "reservations")[:10]
+                        .prefetch_related(
+                                "authors",
+                                "genres",
+                                "items",
+                                Prefetch(
+                                        "reservations",
+                                        queryset=Reservation.objects.filter(
+                                                status=Reservation.StatusReservation.PENDING,
+                                                item__isnull=True,
+                                        ),
+                                        to_attr="prefetched_pending_reservations",
+                                ),
+                        )[:10]
                 )
 
                 serializer = self.get_serializer(books, many=True, context={"request": request})

@@ -2,13 +2,14 @@ import re
 from datetime import datetime
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from django.db.models import Avg
+from django.db.models import Avg, Q
 from .models import * # Importamos todos los modelos del archivo `models.py` (que está en este mismo directorio)
+from .permissions import is_admin
 
 # Crear serializadores acá
 # Para más info copada referirse a: https://www.django-rest-framework.org/tutorial/1-serialization/
@@ -25,6 +26,22 @@ from .models import * # Importamos todos los modelos del archivo `models.py` (qu
 
 
 User = get_user_model()
+
+
+def _validate_user_password(password, attrs, instance=None):
+    """Ejecuta AUTH_PASSWORD_VALIDATORS considerando los atributos del usuario."""
+    if not password:
+        return
+    candidate = User(
+        username=attrs.get("username", getattr(instance, "username", "")),
+        first_name=attrs.get("first_name", getattr(instance, "first_name", "")),
+        last_name=attrs.get("last_name", getattr(instance, "last_name", "")),
+        email=attrs.get("email", getattr(instance, "email", "")),
+    )
+    try:
+        validate_password(password, user=candidate)
+    except DjangoValidationError as error:
+        raise serializers.ValidationError({"password": list(error.messages)}) from error
 
 
 class ChangePasswordSerializer(serializers.Serializer):
@@ -230,6 +247,37 @@ class UserSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Ya existe un usuario registrado con este DNI.")
         return value
 
+    def validate_rol(self, value):
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        if actor and actor.is_authenticated and not is_admin(actor):
+            current_rol = getattr(self.instance, "rol", None)
+            if value == User.Rol.ADMIN or (value != User.Rol.USER and value != current_rol):
+                raise serializers.ValidationError("Solo un administrador puede asignar ese rol.")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        if actor and actor.is_authenticated and not is_admin(actor) and self.instance:
+            if self.instance.rol == User.Rol.ADMIN or self.instance.is_superuser:
+                raise serializers.ValidationError(
+                    "Solo un administrador puede gestionar cuentas administrativas."
+                )
+            if actor.pk != self.instance.pk:
+                if "password" in attrs:
+                    raise serializers.ValidationError({
+                        "password": "No puedes cambiar la contraseña de otro usuario."
+                    })
+                if "is_active" in attrs and attrs["is_active"] != self.instance.is_active:
+                    raise serializers.ValidationError({
+                        "is_active": "Solo un administrador puede cambiar el estado activo de otro usuario."
+                    })
+        if "password" in attrs:
+            _validate_user_password(attrs.get("password"), attrs, instance=self.instance)
+        return attrs
+
     def create(self, validated_data):
         password = validated_data.pop("password", None)
         user = User(**validated_data)
@@ -314,6 +362,11 @@ class UserRegisterSerializer(serializers.ModelSerializer):
         if User.objects.filter(dni=value).exists():
             raise serializers.ValidationError("Ya existe un usuario registrado con este DNI.")
         return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        _validate_user_password(attrs.get("password"), attrs)
+        return attrs
 
     def create(self, validated_data):
         password = validated_data.pop("password")
@@ -420,6 +473,57 @@ class ItemSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate(self, attrs):
+        book = attrs.get("book", getattr(self.instance, "book", None))
+        if book is not None and book.deleted_at is not None:
+            raise serializers.ValidationError({
+                "book": "No se puede asignar un ejemplar a un libro eliminado."
+            })
+
+        new_status = attrs.get("status")
+        if self.instance is None:
+            if new_status in (Item.Status.LOANED, Item.Status.RESERVED):
+                raise serializers.ValidationError({
+                    "status": f"No se puede crear un ejemplar directamente en estado '{new_status}'."
+                })
+            return attrs
+
+        old_status = self.instance.status
+        target_status = new_status if new_status is not None else old_status
+        if target_status == old_status:
+            return attrs
+
+        if target_status in (Item.Status.LOANED, Item.Status.RESERVED):
+            raise serializers.ValidationError({
+                "status": f"El estado '{target_status}' solo puede gestionarse desde préstamos o reservas."
+            })
+
+        if (
+            old_status in (Item.Status.DAMAGED, Item.Status.LOST)
+            and target_status == Item.Status.AVAILABLE
+        ):
+            raise serializers.ValidationError({
+                "status": "Un ejemplar dañado o perdido solo puede volver a estar disponible mediante la acción de revisión (mark-reviewed)."
+            })
+
+        if self.instance.loans.filter(returned_at__isnull=True).exists():
+            raise serializers.ValidationError({
+                "status": "No se puede cambiar el estado de un ejemplar con un préstamo activo sin devolver."
+            })
+
+        if (
+            self.instance.reservations.filter(
+                status=Reservation.StatusReservation.PENDING,
+            )
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+            .exists()
+        ):
+            raise serializers.ValidationError({
+                "status": "No se puede cambiar el estado de un ejemplar con una reserva pendiente vigente."
+            })
+
+        return attrs
+
 
 class ItemSummarySerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(
@@ -469,6 +573,28 @@ class BookSimpleSerializer(serializers.ModelSerializer):
         ]
 
 
+def _get_book_items(obj):
+    if hasattr(obj, "prefetched_items"):
+        return obj.prefetched_items
+    return list(obj.items.all())
+
+
+def _get_available_book_items(obj):
+    if hasattr(obj, "prefetched_available_items"):
+        return obj.prefetched_available_items
+    return [item for item in _get_book_items(obj) if item.status == Item.Status.AVAILABLE]
+
+
+def _get_unassigned_pending_reservations_count(obj):
+    if hasattr(obj, "prefetched_pending_reservations"):
+        return len(obj.prefetched_pending_reservations)
+    return sum(
+        1
+        for r in obj.reservations.all()
+        if r.status == Reservation.StatusReservation.PENDING and r.item_id is None
+    )
+
+
 class BookAvailableOptionSerializer(serializers.ModelSerializer):
     """
     Serializador de libros que tienen ejemplares físicos disponibles,
@@ -494,12 +620,12 @@ class BookAvailableOptionSerializer(serializers.ModelSerializer):
             "available_items",
             "available_count",
         ]
+
     def get_available_items(self, obj):
-        items = obj.items.filter(status=Item.Status.AVAILABLE)
-        return ItemSummarySerializer(items, many=True).data
+        return ItemSummarySerializer(_get_available_book_items(obj), many=True).data
 
     def get_available_count(self, obj):
-        return obj.items.filter(status=Item.Status.AVAILABLE).count()
+        return len(_get_available_book_items(obj))
 
 
 class EditorialPrimaryKeyOrNameField(serializers.PrimaryKeyRelatedField):
@@ -637,15 +763,13 @@ class BookListSerializer(serializers.ModelSerializer):
         ]
 
     def get_total_items(self, obj):
-        return obj.items.count()
+        return len(_get_book_items(obj))
 
     def get_available_items(self, obj):
-        available = obj.items.filter(status=Item.Status.AVAILABLE).count()
-        pending_reservations = obj.reservations.filter(
-            status=Reservation.StatusReservation.PENDING,
-            item__isnull=True,
-        ).count()
-        return max(0, available - pending_reservations)
+        return max(
+            0,
+            len(_get_available_book_items(obj)) - _get_unassigned_pending_reservations_count(obj),
+        )
 
     def get_is_available(self, obj):
         return self.get_available_items(obj) > 0
@@ -719,15 +843,13 @@ class BookDetailSerializer(serializers.ModelSerializer):
         ]
 
     def get_total_items(self, obj):
-        return obj.items.count()
+        return len(_get_book_items(obj))
 
     def get_available_items(self, obj):
-        available = obj.items.filter(status=Item.Status.AVAILABLE).count()
-        pending_reservations = obj.reservations.filter(
-            status=Reservation.StatusReservation.PENDING,
-            item__isnull=True,
-        ).count()
-        return max(0, available - pending_reservations)
+        return max(
+            0,
+            len(_get_available_book_items(obj)) - _get_unassigned_pending_reservations_count(obj),
+        )
 
 
 
@@ -781,31 +903,28 @@ class BookRecommendationSerializer(serializers.ModelSerializer):
         return self.get_cover(obj)
 
     def get_author(self, obj):
-        authors = obj.authors.all()
-        return ", ".join(f"{a.name} {a.last_name}".strip() for a in authors) if authors.exists() else None
+        authors = list(obj.authors.all())
+        return ", ".join(f"{a.name} {a.last_name}".strip() for a in authors) or None
 
     def get_category(self, obj):
-        first_genre = obj.genres.first()
-        return first_genre.name if first_genre else None
+        genres = list(obj.genres.all())
+        return genres[0].name if genres else None
 
     def get_rating(self, obj):
-        avg = getattr(obj, "avg_rating", None)
-        if avg is not None:
-            return round(float(avg), 2)
+        if hasattr(obj, "avg_rating"):
+            return round(float(avg), 2) if (avg := obj.avg_rating) is not None else None
         active_reviews = obj.reviews.filter(deleted_at__isnull=True)
         avg_aggregate = active_reviews.aggregate(avg=Avg("rating"))["avg"]
         return round(float(avg_aggregate), 2) if avg_aggregate is not None else None
 
     def get_total_items(self, obj):
-        return obj.items.count()
+        return len(_get_book_items(obj))
 
     def get_available_items(self, obj):
-        available = obj.items.filter(status=Item.Status.AVAILABLE).count()
-        pending_reservations = obj.reservations.filter(
-            status=Reservation.StatusReservation.PENDING,
-            item__isnull=True,
-        ).count()
-        return max(0, available - pending_reservations)
+        return max(
+            0,
+            len(_get_available_book_items(obj)) - _get_unassigned_pending_reservations_count(obj),
+        )
 
 
 # ==========================================
@@ -832,6 +951,32 @@ class LoanWriteSerializer(serializers.ModelSerializer):
             "due_at": {"required": False},
         }
 
+    def _assert_item_available_for_loan(self, item, user, instance=None):
+        active_loan = Loan.objects.filter(item=item, returned_at__isnull=True)
+        if instance is not None:
+            active_loan = active_loan.exclude(pk=instance.pk)
+        if active_loan.exists():
+            raise serializers.ValidationError({
+                "item": "El ejemplar seleccionado ya se encuentra prestado o no está disponible."
+            })
+
+        is_new_or_different_item = instance is None or instance.item_id != item.id
+        if is_new_or_different_item and item.status != Item.Status.AVAILABLE:
+            has_matching_reservation = (
+                item.status == Item.Status.RESERVED
+                and user is not None
+                and Reservation.objects.filter(
+                    item=item,
+                    user=user,
+                    status=Reservation.StatusReservation.PENDING,
+                    expires_at__gt=timezone.now(),
+                ).exists()
+            )
+            if not has_matching_reservation:
+                raise serializers.ValidationError({
+                    "item": "El ejemplar seleccionado ya se encuentra prestado o no está disponible."
+                })
+
     def validate(self, attrs):
         from datetime import timedelta
         # Asignar valores por defecto para préstamos nuevos
@@ -846,6 +991,16 @@ class LoanWriteSerializer(serializers.ModelSerializer):
         item = attrs.get("item", getattr(self.instance, "item", None))
         user = attrs.get("user", getattr(self.instance, "user", None))
 
+        if self.instance is not None and self.instance.returned_at is not None:
+            if "returned_at" in attrs and attrs["returned_at"] is None:
+                raise serializers.ValidationError({
+                    "returned_at": "No se puede reabrir un préstamo ya devuelto."
+                })
+            if item is not None and item.pk != self.instance.item_id:
+                raise serializers.ValidationError({
+                    "item": "No se puede cambiar el ejemplar de un préstamo ya devuelto."
+                })
+
         # 1. Validaciones de fechas
         if due_at and loaned_at and due_at <= loaned_at:
             raise serializers.ValidationError({"due_at": "La fecha de vencimiento debe ser posterior a la fecha de inicio del préstamo."})
@@ -855,63 +1010,116 @@ class LoanWriteSerializer(serializers.ModelSerializer):
 
         # 2. Validación de disponibilidad del ejemplar
         if item:
-            # Comprobar si el item ya está en uso o tiene un préstamo activo
-            active_loan = Loan.objects.filter(item=item, returned_at__isnull=True)
-            if self.instance:
-                active_loan = active_loan.exclude(pk=self.instance.pk)
-            
-            is_new_or_different_item = not self.instance or self.instance.item != item
-            has_matching_reservation = (
-                user is not None
-                and Reservation.objects.filter(
-                    item=item,
-                    user=user,
-                    status=Reservation.StatusReservation.PENDING,
-                    expires_at__gt=timezone.now(),
-                ).exists()
-            )
-            if active_loan.exists() or (
-                is_new_or_different_item
-                and item.status != Item.Status.AVAILABLE
-                and not (
-                    item.status == Item.Status.RESERVED
-                    and has_matching_reservation
-                )
-            ):
-                raise serializers.ValidationError({"item": "El ejemplar seleccionado ya se encuentra prestado o no está disponible."})
-        
+            if (self.instance is None or item.pk != self.instance.item_id) and item.book.deleted_at is not None:
+                raise serializers.ValidationError({
+                    "item": "No se puede prestar un ejemplar de un libro eliminado."
+                })
+            if returned_at is None:
+                self._assert_item_available_for_loan(item, user, instance=self.instance)
+
         return attrs
 
     def create(self, validated_data):
         with transaction.atomic():
-            loan = super().create(validated_data)
-            item = loan.item
-            item.status = Item.Status.LOANED
-            item.save()
-            reservation = Reservation.objects.filter(
-                item=item,
-                user=loan.user,
+            target_item = validated_data["item"]
+            locked_item = Item.objects.select_for_update().get(pk=target_item.pk)
+            validated_data["item"] = locked_item
+
+            if validated_data.get("returned_at") is None:
+                self._assert_item_available_for_loan(
+                    locked_item,
+                    validated_data.get("user"),
+                    instance=None,
+                )
+
+            reservation = Reservation.objects.select_for_update().filter(
+                item=locked_item,
+                user=validated_data.get("user"),
                 status=Reservation.StatusReservation.PENDING,
+                expires_at__gt=timezone.now(),
             ).first()
+
+            try:
+                loan = super().create(validated_data)
+            except IntegrityError:
+                raise serializers.ValidationError({
+                    "item": "El ejemplar seleccionado ya se encuentra prestado o no está disponible."
+                })
+
+            if loan.returned_at is None:
+                locked_item.status = Item.Status.LOANED
+                locked_item.save(update_fields=["status", "updated_at"])
+
             if reservation:
                 reservation.status = Reservation.StatusReservation.COMPLETED
                 reservation.save(update_fields=["status", "updated_at"])
             return loan
 
     def update(self, instance, validated_data):
-        previous_item = instance.item
-        loan = super().update(instance, validated_data)
-        # Si cambiaron el ejemplar físico, liberamos el anterior
-        if previous_item != loan.item:
-            previous_item.status = Item.Status.AVAILABLE
-            previous_item.save()
-        # Si ya tiene fecha de devolución, vuelve a estar DISPONIBLE; si no, queda PRESTADO
-        if loan.returned_at is not None:
-            loan.item.status = Item.Status.AVAILABLE
-        else:
-            loan.item.status = Item.Status.LOANED
-        loan.item.save()
-        return loan
+        with transaction.atomic():
+            locked_loan = Loan.objects.select_for_update().get(pk=instance.pk)
+            was_returned = locked_loan.returned_at is not None
+            candidate_item = validated_data.get("item", locked_loan.item)
+            item_ids = sorted({locked_loan.item_id, candidate_item.pk})
+            locked_items = {
+                obj.pk: obj
+                for obj in Item.objects.select_for_update().filter(pk__in=item_ids).order_by("pk")
+            }
+            previous_item = locked_items[locked_loan.item_id]
+            target_item = locked_items[candidate_item.pk]
+            if "item" in validated_data:
+                validated_data["item"] = target_item
+
+            new_returned_at = validated_data.get("returned_at", locked_loan.returned_at)
+            if was_returned and new_returned_at is None:
+                raise serializers.ValidationError({
+                    "returned_at": "No se puede reabrir un préstamo ya devuelto."
+                })
+
+            if new_returned_at is None:
+                self._assert_item_available_for_loan(
+                    target_item,
+                    validated_data.get("user", locked_loan.user),
+                    instance=locked_loan,
+                )
+
+            reservation = None
+            if not was_returned and new_returned_at is None and target_item.pk != previous_item.pk:
+                reservation = Reservation.objects.select_for_update().filter(
+                    item=target_item,
+                    user=validated_data.get("user", locked_loan.user),
+                    status=Reservation.StatusReservation.PENDING,
+                    expires_at__gt=timezone.now(),
+                ).first()
+
+            try:
+                loan = super().update(locked_loan, validated_data)
+            except IntegrityError:
+                raise serializers.ValidationError({
+                    "item": "El ejemplar seleccionado ya se encuentra prestado o no está disponible."
+                })
+
+            # Si cambiaron el ejemplar físico, liberamos el anterior solo si figuraba prestado
+            if previous_item.pk != loan.item_id and previous_item.status == Item.Status.LOANED:
+                previous_item.status = Item.Status.AVAILABLE
+                previous_item.save(update_fields=["status", "updated_at"])
+
+            # Si ya tiene fecha de devolución, vuelve a AVAILABLE salvo que esté DAMAGED/LOST
+            current_item = locked_items[loan.item_id]
+            if loan.returned_at is not None:
+                if current_item.status not in (Item.Status.DAMAGED, Item.Status.LOST):
+                    current_item.status = Item.Status.AVAILABLE
+                    current_item.save(update_fields=["status", "updated_at"])
+            else:
+                if current_item.status != Item.Status.LOANED:
+                    current_item.status = Item.Status.LOANED
+                    current_item.save(update_fields=["status", "updated_at"])
+
+            if reservation:
+                reservation.status = Reservation.StatusReservation.COMPLETED
+                reservation.save(update_fields=["status", "updated_at"])
+
+            return loan
     
 
 class LoanReadSerializer(serializers.ModelSerializer):
@@ -1095,6 +1303,11 @@ class FavoriteSerializer(serializers.ModelSerializer):
             "book_detail",
         ]
         read_only_fields = ["id", "user"]
+
+    def validate_book(self, book):
+        if book.deleted_at is not None:
+            raise serializers.ValidationError("No se puede agregar a favoritos un libro eliminado.")
+        return book
 
     def create(self, validated_data):
         favorite, _ = self.Meta.model.objects.get_or_create(**validated_data)
